@@ -302,7 +302,37 @@ def monthly_view(df, order, cmap):
         st.dataframe(tab.round(1), width="stretch")
 
 
+def full_month_cutoff(df):
+    """(viimeisin vuosi, sen viimeinen kk, onko kuukausi kesken, viimeinen täysi kk).
+    Tammikuussa ei ole vielä täyttä kuukautta, jolloin viimeinen täysi kk = 12."""
+    last_year = int(df["vuosi"].max())
+    last_month = int(df.loc[df["vuosi"] == last_year, "kk"].max())
+    today = date.today()
+    running = (last_year, last_month) == (today.year, today.month)
+    last_full = last_month - 1 if running else last_month
+    return last_year, last_month, running, (last_full or 12)
+
+
+def only_full_months(d, cutoff):
+    """Rajaa joka vuodelta tammi–viimeinen täysi kk; kuluva kuukausi pois."""
+    last_year, last_month, running, last_full = cutoff
+    d = d[d["kk"] <= last_full]
+    if running:
+        d = d[~((d["vuosi"] == last_year) & (d["kk"] == last_month))]
+    return d
+
+
 def yearly_view(df, order, cmap):
+    cutoff = full_month_cutoff(df)
+    last_full = cutoff[3]
+    same = st.toggle(f"Vain tammi–{KK[last_full - 1]} joka vuodelta", value=True,
+                     key="yearly_same",
+                     help="Vertaa samoja täysiä kuukausia joka vuodelta (YTD). "
+                          "Kuluva kuukausi ei ole mukana. Pois päältä: koko vuodet.")
+    period = f"tammi–{KK[last_full - 1]}" if same else "koko vuosi"
+    if same:
+        df = only_full_months(df, cutoff)
+
     parts = df[df["tyyppi"].isin(["eritelty", "talous"])]
     yearly = parts.pivot_table(index="vuosi", columns="kohde", values="kwh", aggfunc="sum").fillna(0)
     totals = df[df["tyyppi"] == "kokonais"].groupby("vuosi")["kwh"].sum()
@@ -312,13 +342,13 @@ def yearly_view(df, order, cmap):
     # Tunnusluvut viimeisimmältä vuodelta
     y = years[-1]
     cols = st.columns(4)
-    cols[0].metric(f"Kokonaiskulutus {y}", f"{fmt(totals.get(y, 0))} kWh",
+    cols[0].metric(f"Kokonaiskulutus {y} ({period})", f"{fmt(totals.get(y, 0))} kWh",
                    help=f"{nmonths.get(y, 0)} kuukautta")
     if len(years) > 1 and y - 1 in totals:
-        prev = df[(df["vuosi"] == y - 1) & (df["tyyppi"] == "kokonais") &
-                  (df["kk"] <= df[df["vuosi"] == y]["kk"].max())]["kwh"].sum()
-        cols[1].metric("Muutos edelliseen vuoteen (sama jakso)",
-                       f"{(totals[y] / prev - 1) * 100:+.1f} %" if prev else "–")
+        prev = totals[y - 1]
+        cols[1].metric(f"Muutos edelliseen vuoteen ({period})",
+                       f"{(totals[y] / prev - 1) * 100:+.1f} %" if prev else "–",
+                       help=None if same else "Koko vuodet: kesken oleva vuosi on vajaa.")
     with st.spinner("Haetaan lämpötiloja…"):
         per = df.loc[df["vuosi"] == y, "kuukausi"].unique()
         tdict, tsrc = temps_for(list(per))
@@ -353,7 +383,8 @@ def yearly_view(df, order, cmap):
     fig.add_scatter(x=[str(v) for v in years], y=[totals.get(v) for v in years], mode="text",
                     text=[fmt(totals.get(v, 0)) for v in years], textposition="top center",
                     showlegend=False, hoverinfo="skip")
-    fig.update_layout(barmode="stack", bargap=0.45, height=460, title="Vuosikulutus kohteittain (kWh)",
+    fig.update_layout(barmode="stack", bargap=0.45, height=460,
+                      title=f"Vuosikulutus kohteittain, {period} (kWh)",
                       legend=dict(orientation="h", y=-0.12), margin=dict(l=10, r=10, t=50, b=10))
     fig.update_xaxes(type="category")  # vuodet kokonaislukuina, ei 2024,5
     fig.update_yaxes(gridcolor="rgba(128,128,128,0.15)")
@@ -376,7 +407,8 @@ def yearly_view(df, order, cmap):
                      marker=dict(color=SERIES[i % len(SERIES)],
                                  line=dict(width=1, color="rgba(255,255,255,0.9)")),
                      hovertemplate=f"{v} %{{x}}: %{{y:,.0f}} kWh<extra></extra>")
-    fig2.update_layout(title="Kokonaiskulutus kuukausittain, vuosivertailu (kWh)", height=400,
+    fig2.update_layout(title=f"Kokonaiskulutus kuukausittain, vuosivertailu, {period} (kWh)",
+                       height=400,
                        barmode="group", bargap=0.25, bargroupgap=0.05,
                        margin=dict(l=10, r=10, t=50, b=10), hovermode="x unified",
                        legend=dict(orientation="h", y=-0.15))
@@ -419,15 +451,8 @@ def group_view(df):
     parts = df[df["tyyppi"].isin(["eritelty", "talous"])].copy()
     parts["ryhma"] = parts["kohde"].map(group_of)
     all_years = sorted(parts["vuosi"].unique())
-    last_year = all_years[-1]
-    last_month = int(parts.loc[parts["vuosi"] == last_year, "kk"].max())
-    # Vertailuun vain täydet kuukaudet: kuluva kuukausi jätetään pois.
-    # Tammikuussa ei ole vielä yhtään täyttä kuukautta, jolloin verrataan koko vuosia.
-    today = date.today()
-    running = (last_year, last_month) == (today.year, today.month)
-    last_full = last_month - 1 if running else last_month
-    if last_full == 0:
-        last_full = 12
+    cutoff = full_month_cutoff(parts)
+    last_full = cutoff[3]
 
     # Lämpötilamalli kaikista kuukausista, joilla lämmitys on mitattu
     heat = parts[parts["ryhma"] == "Lämmitys"].groupby("kuukausi")["kwh"].sum()
@@ -443,6 +468,7 @@ def group_view(df):
     years = c1.multiselect("Vuodet", all_years,
                            default=[y for y in all_years if y >= PREV_YEAR_FROM] or all_years)
     same = c2.toggle(f"Vain tammi–{KK[last_full - 1]} joka vuodelta", value=True,
+                     key="group_same",
                      help="Vertaa samoja täysiä kuukausia joka vuodelta (YTD). "
                           "Kuluva kuukausi ei ole mukana.")
     corrected = c3.toggle("Lämpötilakorjattu lämmitys", value=False, disabled=model is None,
@@ -455,9 +481,7 @@ def group_view(df):
     years = sorted(years)
     d = parts[parts["vuosi"].isin(years)]
     if same:
-        d = d[d["kk"] <= last_full]
-        if running:
-            d = d[~((d["vuosi"] == last_year) & (d["kk"] == last_month))]
+        d = only_full_months(d, cutoff)
 
     tab = (d.pivot_table(index="ryhma", columns="vuosi", values="kwh", aggfunc="sum")
            .reindex(index=list(GROUPS), columns=years).fillna(0))

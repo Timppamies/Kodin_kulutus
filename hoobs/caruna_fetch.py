@@ -29,6 +29,7 @@ Caruna päivittää edellisen päivän kulutuksen yleensä seuraavana päivänä
 import argparse
 import configparser
 import csv
+import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -61,12 +62,47 @@ def soup_of(r):
 
 
 def meta_refresh_url(soup):
-    """<meta http-equiv="refresh" content="0;URL=/polku"> -> /polku"""
-    meta = soup.find("meta", attrs={"http-equiv": lambda v: v and v.lower() == "refresh"}) \
-        or soup.find("meta")
+    """<meta http-equiv="refresh" content="0;URL=/polku"> -> /polku, tai None."""
+    meta = soup.find("meta", attrs={"http-equiv": lambda v: v and v.lower() == "refresh"})
+    if meta is None or not meta.get("content"):
+        return None
     content = meta["content"]
     i = content.lower().find("url=")
-    return content[i + 4:] if i >= 0 else content[6:]
+    return (content[i + 4:] if i >= 0 else content[6:]).strip(" '\"")
+
+
+JS_REDIRECT = re.compile(
+    r"""(?:window\.)?location(?:\.href)?\s*(?:=|\.replace\(|\.assign\()\s*["']([^"']+)["']""")
+
+
+def next_url(r):
+    """Seuraava osoite sivulta: meta refresh tai JavaScript-ohjaus, muuten None."""
+    soup = soup_of(r)
+    url = meta_refresh_url(soup)
+    if url:
+        return url
+    m = JS_REDIRECT.search(r.text)
+    return m.group(1) if m else None
+
+
+def fail(r, step, why):
+    """Tallentaa sivun vianetsintää varten ja lopettaa selkeällä viestillä."""
+    path = BASE / f"caruna_debug_{step}.html"
+    try:
+        path.write_bytes(r.content)
+    except OSError:
+        pass
+    soup = soup_of(r)
+    title = soup.title.get_text(strip=True) if soup.title else ""
+    text = " ".join(soup.get_text(" ", strip=True).split())[:300]
+    hint = ""
+    low = (title + " " + text).lower()
+    if r.status_code >= 500 or any(w in low for w in ("huolto", "maintenance", "häiriö", "unavailable")):
+        hint = "\nCaruna Plus näyttää olevan huollossa tai häiriössä: haku yrittää huomenna uudelleen."
+    raise SystemExit(
+        f"Kirjautuminen pysähtyi vaiheessa '{step}': {why}\n"
+        f"  HTTP {r.status_code}  {r.url}\n  otsikko: {title!r}\n  teksti: {text!r}\n"
+        f"  sivu tallennettu: {path}{hint}")
 
 
 def hidden_vars(soup):
@@ -85,14 +121,25 @@ def login(username, password):
                json={"redirectAfterLogin": BASE_URL, "language": "fi"}, timeout=TIMEOUT)
     r.raise_for_status()
     r = s.get(r.json()["loginRedirectUrl"], timeout=TIMEOUT)
-    log("login redirect", r.status_code)
+    log("login redirect", r.status_code, r.url)
 
-    r = s.get(urljoin(AUTH_URL, meta_refresh_url(soup_of(r))), timeout=TIMEOUT)
+    # Kirjautumissivulle joko välisivun ohjauksella tai suoraan
+    for _ in range(3):
+        if soup_of(r).find("form") is not None:
+            break
+        nxt = next_url(r)
+        if not nxt:
+            fail(r, "kirjautumissivu", "sivulla ei ole lomaketta eikä uudelleenohjausta")
+        r = s.get(urljoin(r.url, nxt), timeout=TIMEOUT)
+        log("ohjaus", r.status_code, r.url)
     soup = soup_of(r)
     log("kirjautumissivu", r.status_code, r.url)
+    form = soup.find("form")
+    if form is None or not form.get("action"):
+        fail(r, "kirjautumissivu", "kirjautumislomaketta ei löytynyt")
 
     # Lomakkeen action muutetaan samoin kuin sivun JavaScript tekisi
-    action = soup.find("form")["action"]
+    action = form["action"]
     action = action.lstrip(".")[:11] + "0-userIDPanel-usernameLogin-loginWithUserID"
     data = hidden_vars(soup)
     data["ttqusername"] = username
@@ -120,9 +167,13 @@ def login(username, password):
                          "(tai Caruna on muuttanut kirjautumista)")
     r = s.get(AUTH_URL + "/portal" + nxt.lstrip("."), timeout=TIMEOUT)
 
-    r = s.get(urljoin(r.url, meta_refresh_url(soup_of(r))), timeout=TIMEOUT)
+    nxt = next_url(r)
+    if nxt:
+        r = s.get(urljoin(r.url, nxt), timeout=TIMEOUT)
     soup = soup_of(r)
     form = soup.find("form")
+    if form is None or form.get("action") is None:
+        fail(r, "paluu", "OpenID-paluulomaketta ei löytynyt")
     r = s.post(urljoin(r.url, form["action"]), data=hidden_vars(soup),
                allow_redirects=False, timeout=TIMEOUT)
 

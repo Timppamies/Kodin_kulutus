@@ -339,12 +339,19 @@ def yearly_view(df, order, cmap):
     nmonths = df[df["tyyppi"] == "kokonais"].groupby("vuosi")["kk"].nunique()
     years = list(yearly.index)
 
-    # Tunnusluvut viimeisimmältä vuodelta
-    y = years[-1]
+    if not years:
+        st.info("Vertailujaksolla ei ole vielä dataa.")
+        return
+
+    # Tunnusluvut viimeisimmältä vuodelta, jolta kokonaiskulutus on tiedossa
+    # (vuodenvaihteessa uuden vuoden Shelly-rivit tulevat ennen Carunan kokonaislukua)
+    with_total = [v for v in years if v in totals.index]
+    y = with_total[-1] if with_total else years[-1]
     cols = st.columns(4)
-    cols[0].metric(f"Kokonaiskulutus {y} ({period})", f"{fmt(totals.get(y, 0))} kWh",
+    cols[0].metric(f"Kokonaiskulutus {y} ({period})",
+                   f"{fmt(totals[y])} kWh" if y in totals.index else "–",
                    help=f"{nmonths.get(y, 0)} kuukautta")
-    if len(years) > 1 and y - 1 in totals:
+    if y in totals.index and (y - 1) in totals.index:
         prev = totals[y - 1]
         cols[1].metric(f"Muutos edelliseen vuoteen ({period})",
                        f"{(totals[y] / prev - 1) * 100:+.1f} %" if prev else "–",
